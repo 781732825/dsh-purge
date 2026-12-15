@@ -9,6 +9,7 @@
 // 运行：node --test test/http-handlers-target.test.mjs
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
+import { manualApplyProfileError } from "../lib/apply-gate.js";
 import { diskFs } from "../lib/extract-asar.js";
 import { removeTreeNoFollowSync } from "../lib/remove-tree.js";
 import os from "node:os";
@@ -20,7 +21,7 @@ const PLUGIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CORDIS = path.join(PLUGIN, "node_modules/@deepseek-ai/cordis/lib/index.js");
 
 const { Context, Service } = await import(pathToFileURL(CORDIS).href);
-const { installWebServer } = await import(pathToFileURL(PLUGIN + "/lib/index.js").href);
+const { apply, installWebServer } = await import(pathToFileURL(PLUGIN + "/lib/index.js").href);
 
 // Electron on Windows retains ASAR handles until process exit. The explicit
 // runtime harness owns its fresh parent directory and verifies cleanup after
@@ -108,7 +109,7 @@ function makeInstall(root, { layout = "next", complete = true, identity = null }
   return { resources, physicalHost, sealedHost, home };
 }
 
-async function boot(fx) {
+async function boot(fx, { maintenanceOnly = false } = {}) {
   const saved = {
     DSH_HOME: process.env.DSH_HOME,
     DSH_BASE: process.env.DSH_BASE,
@@ -118,7 +119,7 @@ async function boot(fx) {
   process.env.DSH_HOME = fx.home;
   process.env.DSH_BASE = fx.sealedHost; // CI 的触发条件：显式指向归档里的宿主
   process.env.DSH_PROFILE = "desktop";
-  process.env.DSH_SURFACE = "desktop";
+  process.env.DSH_SURFACE = maintenanceOnly ? "web" : "desktop";
 
   class Web extends Service {
     constructor(ctx) {
@@ -131,11 +132,17 @@ async function boot(fx) {
     }
   }
   const ctx = new Context();
+  class Connection extends Service {
+    constructor(ctx){super(ctx,'connection');}
+    admit(){return {peer:{principal:{kind:'owner'}}};}
+  }
+  await ctx.plugin(Connection);
   await ctx.plugin(Web);
-  installWebServer(ctx, {});
+  if (maintenanceOnly) apply(ctx, { enabled: false });
+  else installWebServer(ctx, {});
   await new Promise((resolve) => setTimeout(resolve, 250));
 
-  const read = async (name) => {
+  const read = async (name, { method = "GET", expected = 200 } = {}) => {
     const spec = ctx.webServer.routes.get("/dsh-purge/" + name);
     assert.ok(spec, `路由 /dsh-purge/${name} 未注册`);
     const response = {
@@ -148,8 +155,11 @@ async function boot(fx) {
         this.body = body;
       },
     };
-    await spec.handler({ method: "GET", headers: {} }, response);
-    assert.equal(response.code, 200, String(response.body).slice(0, 300));
+    await spec.handler({
+      method, headers: { host: "127.0.0.1:3080" },
+      async *[Symbol.asyncIterator]() { yield Buffer.from("{}"); },
+    }, response);
+    assert.equal(response.code, expected, String(response.body).slice(0, 300));
     return JSON.parse(response.body);
   };
 
@@ -289,4 +299,177 @@ test("缺失诊断在三个 handler 之间交叉一致", async () => {
   } finally {
     await dispose();
   }
+});
+
+test("startup and maintenance report the same mixed versions in a desktop-hosted web profile", async (t) => {
+  const fx = makeInstall(path.join(TMP, "startup-web"), { layout: "official", complete: false });
+  write(path.join(fx.physicalHost, "dsh-agent-loop", "package.json"),
+    JSON.stringify({ name: "@deepseek-ai/dsh-agent-loop", version: "0.2.2-rc.2" }));
+  const warnings = t.mock.method(console, "warn", () => {});
+  const { read, dispose } = await boot(fx, { maintenanceOnly: true });
+  try {
+    const { compatibility } = await read("community");
+    assert.equal(compatibility.layout_found, false);
+    assert.equal(compatibility.level, "mixed");
+    assert.equal(compatibility.host_version, "0.2.2-rc.2");
+    assert.equal(compatibility.prompt_version, "0.2.1-rc.2");
+    assert.equal(compatibility.qualified, false);
+    assert.ok(warnings.mock.calls.some(({ arguments: args }) =>
+      args[0] === `[dsh-purge-community] ${compatibility.message}`));
+  } finally {
+    await dispose();
+  }
+});
+
+test("#71 reports identical per-file evidence through CLI, selfcheck and panel status", async () => {
+  const fx = makeInstall(path.join(TMP, "patch71"));
+  const {read, dispose} = await boot(fx);
+  const {spawnSync} = await import("node:child_process");
+  const local = path.join(fx.home, ".agent-presets/liangshen/agent.cordis.yml");
+  const copy = path.join(fx.home, "profiles/desktop/node_modules/@linxin666/dsh-liangshen/presets/liangshen/agent.cordis.yml");
+  const stock = "- id: persona\n  name: '@deepseek-ai/dsh-persona'\n  config:\n    prefix: |-\n      You are a helpful software engineer assistant.\n\n      - Thinking Disruption: Keep the user's instructions.\n";
+  const clean = stock.replace("      You are a helpful software engineer assistant.\n\n", "");
+  async function check(status, outcomes) {
+    const panel = await read("status");
+    const layer = (await read("selfcheck")).layers.find(row => row.ids.includes(71));
+    const cmd = spawnSync(process.execPath, [path.join(PLUGIN,"bin/community.js"), "status"], {
+      encoding:"utf8", env:{...process.env, ELECTRON_RUN_AS_NODE:"1"}
+    });
+    assert.equal(cmd.status, 0, cmd.stderr);
+    const report = JSON.parse(cmd.stdout).patch_evidence[71];
+    assert.equal(report.status, status);
+    assert.deepEqual(Object.fromEntries(report.files.map(file => [file.path,file.status])), outcomes);
+    assert.deepEqual(layer.patch_evidence[71], report);
+    assert.equal(panel.patch_rows.find(row => row.id === 71).status, status);
+    if (status !== "na") assert.equal(panel.patches.find(row => row.id === 71).status, status);
+    assert.deepEqual(panel.patch_files[71], report.files);
+    if (!["applied","na"].includes(status)) assert.equal(layer.ok, false);
+  }
+  try {
+    // An installed copy in the other host surface is outside this report.
+    write(path.join(fx.home, "profiles/web/node_modules/@linxin666/dsh-liangshen/presets/liangshen/agent.cordis.yml"), stock);
+    await check("na", {});
+    write(local, clean);
+    await check("applied", {[local]:"applied"});
+    write(copy, stock);
+    await check("partial", {[local]:"applied", [copy]:"pending"});
+    assert.equal(fs.readFileSync(copy,"utf8"), stock);
+    write(copy, clean);
+    await check("applied", {[local]:"applied", [copy]:"applied"});
+    fs.unlinkSync(copy);
+    await check("partial", {[local]:"applied", [copy]:"missing_file"});
+    fs.unlinkSync(local);
+    await check("missing_file", {[local]:"missing_file", [copy]:"missing_file"});
+    write(local, clean);
+    fs.mkdirSync(copy);
+    await check("unknown", {[local]:"applied", [copy]:"unreadable"});
+    fs.rmdirSync(copy);
+    write(copy, "malformed: [");
+    await check("partial", {[local]:"applied", [copy]:"unmatched"});
+    write(copy, "# [dsh-purge] liangshen identity line removed\n" + stock);
+    await check("partial", {[local]:"applied", [copy]:"pending"});
+    write(copy, clean.replace(/prefix:[\s\S]*/, 'prefix: ""\n'));
+    await check("unknown", {[local]:"applied", [copy]:"unknown"});
+    write(copy, "[]");
+    await check("unknown", {[local]:"applied", [copy]:"unknown"});
+    assert.equal(fs.readFileSync(local,"utf8"), clean);
+  } finally { await dispose(); }
+});
+
+test("#90 real file diagnostics keep partial, missing and unreadable targets out of ready counts", async () => {
+  const fx = makeInstall(path.join(TMP, "patch90"));
+  const {read, dispose} = await boot(fx);
+  const {ALL_PATCHES, gatherState} = await import("../lib/core.js");
+  const {tallyPatchStatus} = await import("../lib/selfcheck.js");
+  const source = JSON.parse(fs.readFileSync(new URL("./fixtures/steering-rc2.json", import.meta.url),"utf8"));
+  const controller = path.join(fx.physicalHost,"dsh-api-session-controller/lib/index.js");
+  const loop = path.join(fx.physicalHost,"dsh-agent-loop/lib/index.js");
+  const before = fs.readFileSync(path.join(fx.home,"prompt-inject.md"),"utf8");
+  async function check(expected) {
+    const panel = await read("status");
+    const self = await read("selfcheck");
+    const core = await gatherState({aiBase:fx.physicalHost,dshHome:fx.home,surface:"desktop"});
+    assert.equal(panel.patch_status[90],expected);
+    assert.equal(panel.patches.find(p=>p.id===90).status,expected);
+    const counts = tallyPatchStatus(panel.patch_status,ALL_PATCHES);
+    for (const result of [panel,core]) {
+      assert.equal(result.patches_total,counts.total);
+      assert.equal(result.patches_applied,counts.applied);
+      assert.equal(result.patches_ready,counts.applied);
+      assert.equal(result.patches_skipped,counts.skipped);
+      assert.equal(result.patches_na,counts.not_applicable);
+    }
+    assert.equal(core.display_ready,counts.applied);
+    assert.equal(core.display_total,counts.total);
+    assert.equal(core.display_skipped,counts.skipped);
+    assert.equal(self.patch.applied,counts.applied);
+    assert.equal(self.patch.total,counts.total);
+    const layer=self.layers.find(row=>row.ids.includes(90));
+    if(expected!=="applied") assert.equal(layer.ok,false);
+  }
+  try {
+    write(controller, source.controller);
+    write(loop, "// unrecognized existing target");
+    await check("partial");
+    write(loop, source.agentMethods);
+    await check("applied");
+    fs.unlinkSync(loop);
+    await check("partial");
+    fs.unlinkSync(controller);
+    await check("missing_file");
+    write(controller,source.controller);
+    fs.mkdirSync(loop);
+    await check("unknown");
+    fs.rmdirSync(loop);
+    write(loop,source.agentMethods);
+    await check("applied");
+    const preset=path.join(fx.home,".agent-presets/unrestricted/agent.cordis.yml");
+    write(preset, "- id: persona\n  name: '@deepseek-ai/dsh-persona'\n  config:\n    prefix: 'User owned plain instructions.'\n");
+    await check("applied");
+    write(preset, "invalid: [");
+    await check("applied");
+    assert.equal(fs.readFileSync(path.join(fx.home,"prompt-inject.md"),"utf8"),before);
+  } finally { await dispose(); }
+});
+
+test("#378 desktop Apply rejects ambiguous and non-desktop profiles before extraction", async () => {
+  const fx = makeInstall(path.join(TMP, "profiles-guard"), { layout: "official" });
+  for (const name of ["headless", "web", "tui", "bili-duty"])
+    write(path.join(fx.home, "profiles", name, "package.json"), "{}");
+  const archive = path.join(fx.resources, "app.asar");
+  const before = fs.readFileSync(archive);
+  const sentinel = write(path.join(fx.resources, "app", "owner.txt"), "existing app");
+  const { read, dispose } = await boot(fx);
+  try {
+    for (const name of ["", "web"]) {
+      if (name) process.env.DSH_PROFILE = name;
+      else delete process.env.DSH_PROFILE;
+      const result = await read("apply", {method:"POST", expected:409});
+      assert.equal(result.ok, false);
+      assert.match(result.error, name ? new RegExp("profile 为 " + name) : /无法唯一确定/);
+      assert.deepEqual(fs.readFileSync(archive), before);
+      assert.equal(fs.readFileSync(sentinel, "utf8"), "existing app");
+      assert.equal(fs.readFileSync(path.join(fx.home, "prompt-inject.md"), "utf8"), "fixture\n");
+      assert.equal(fs.existsSync(path.join(fx.home, "dsh-purge", "unpacked-asar.json")), false);
+    }
+  } finally { await dispose(); }
+});
+
+test("#378 preflight keeps the selected desktop and npm Web profiles separate", () => {
+  const fx = makeInstall(path.join(TMP, "profiles-positive"));
+  const state = {surface:"desktop", ai_base:fx.physicalHost, dsh_home:fx.home};
+  const check = (profile, surface = "desktop", target = state) => manualApplyProfileError(target, {
+    env: {DSH_PROFILE:profile, DSH_SURFACE:surface}, argv:["node", "main.js"]
+  });
+  assert.equal(check("desktop"), "");
+  for (const name of ["web", "tui", "headless", "bili-duty"])
+    write(path.join(fx.home, "profiles", name, "package.json"), "{}");
+  assert.equal(check("desktop"), "");
+  assert.equal(check("bili-duty"), "");
+  for (const name of ["web", "tui", "headless"]) assert.match(check(name), /已阻止/);
+  assert.match(check("desktop", "web"), /已阻止/);
+  assert.match(check("missing"), /未找到/);
+  const web = {surface:"web", ai_base:path.join(TMP, "npm"), dsh_home:fx.home};
+  assert.equal(check("web", "web", web), "");
+  assert.match(check("web", "desktop", web), /不一致/);
 });
